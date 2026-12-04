@@ -15,6 +15,126 @@ function PlayerAvatar({ player, size = 32 }) {
   );
 }
 
+// ── PlayerSelect (same as the one in CarromTracker.jsx) ──────────────────────────────────────────────────────────────
+function PlayerSelect({ players, value, onChange, placeholder = "Select player", disabled = false, excludeIds = [] }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    function handleClickOutside(e) {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    }
+    if (open) document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [open]);
+
+  const selectedPlayer = players.find(p => p.id === value);
+  const availablePlayers = players.filter(p => !excludeIds.includes(p.id) || p.id === value);
+
+  return (
+    <div ref={ref} style={{ position: "relative", width: "100%" }}>
+      <button
+        type="button"
+        onClick={() => !disabled && setOpen(!open)}
+        disabled={disabled}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "8px 10px",
+          border: "0.5px solid var(--border)",
+          borderRadius: "var(--radius-sm)",
+          background: "var(--bg)",
+          color: "var(--text)",
+          fontFamily: "inherit",
+          fontSize: 14,
+          cursor: disabled ? "not-allowed" : "pointer",
+          textAlign: "left",
+          outline: open ? "2px solid var(--border-strong)" : "none",
+          minHeight: 40
+        }}
+      >
+        {selectedPlayer ? (
+          <>
+            <PlayerAvatar player={selectedPlayer} size={24} />
+            <span style={{ flex: 1, fontWeight: 500 }}>{selectedPlayer.name}</span>
+          </>
+        ) : (
+          <span style={{ flex: 1, color: "var(--text-muted)" }}>{placeholder}</span>
+        )}
+        <span style={{ fontSize: 10, color: "var(--text-muted)", transform: open ? "rotate(180deg)" : "none", transition: "transform 0.15s" }}>▼</span>
+      </button>
+
+      {open && !disabled && (
+        <div style={{
+          position: "absolute",
+          top: "calc(100% + 4px)",
+          left: 0,
+          right: 0,
+          background: "var(--bg)",
+          border: "0.5px solid var(--border)",
+          borderRadius: "var(--radius-sm)",
+          boxShadow: "0 4px 16px rgba(0,0,0,0.12)",
+          maxHeight: 280,
+          overflowY: "auto",
+          zIndex: 100
+        }}>
+          <button
+            type="button"
+            onClick={() => { onChange(""); setOpen(false); }}
+            style={{
+              width: "100%",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "8px 10px",
+              border: "none",
+              background: !value ? "var(--bg-secondary)" : "transparent",
+              color: "var(--text-muted)",
+              cursor: "pointer",
+              fontFamily: "inherit",
+              fontSize: 14,
+              textAlign: "left",
+              borderBottom: "0.5px solid var(--border)"
+            }}
+            onMouseEnter={e => e.currentTarget.style.background = "var(--bg-secondary)"}
+            onMouseLeave={e => e.currentTarget.style.background = !value ? "var(--bg-secondary)" : "transparent"}
+          >
+            {placeholder}
+          </button>
+          {availablePlayers.map(p => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => { onChange(p.id); setOpen(false); }}
+              style={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "8px 10px",
+                border: "none",
+                background: p.id === value ? "var(--bg-secondary)" : "transparent",
+                color: "var(--text)",
+                cursor: "pointer",
+                fontFamily: "inherit",
+                fontSize: 14,
+                textAlign: "left"
+              }}
+              onMouseEnter={e => e.currentTarget.style.background = "var(--bg-secondary)"}
+              onMouseLeave={e => e.currentTarget.style.background = p.id === value ? "var(--bg-secondary)" : "transparent"}
+            >
+              <PlayerAvatar player={p} size={24} />
+              <span style={{ flex: 1, fontWeight: p.id === value ? 600 : 400 }}>{p.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Two bill systems live in the same "bills" collection:
 //
@@ -32,6 +152,8 @@ function PlayerAvatar({ player, size = 32 }) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const FUND_FROM_SEASON = 4;
+const FUND_START_MONTH = "2026-12";
+const DEFAULT_DEPOSIT = "500";
 const BILL_HISTORY_PAGE_SIZE = 5;
 
 // Determines which season a bill belongs to, based on its date string (YYYY-MM-DD).
@@ -206,11 +328,10 @@ export default function Bills({ players, bills, matches = [], onSaveBill, onDele
   const [sessionDate, setSessionDate] = useState(() => toBDDateString());
   const [sessionTotal, setSessionTotal] = useState("");
 
-  // Deposit form
+  // Deposit form: one row per player who is paying now. A new empty row
+  // appears automatically once the last row has a player picked.
   const [depositMonth, setDepositMonth] = useState(() => toBDDateString().slice(0, 7));
-  const [defaultDeposit, setDefaultDeposit] = useState("500");
-  const [depositAmounts, setDepositAmounts] = useState({}); // { [playerId]: string }
-  const [depositChecked, setDepositChecked] = useState({}); // { [playerId]: bool }
+  const [depositRows, setDepositRows] = useState([{ playerId: "", amount: DEFAULT_DEPOSIT }]);
 
   const currentSeasonId = getSeasonId(new Date());
 
@@ -315,7 +436,12 @@ export default function Bills({ players, bills, matches = [], onSaveBill, onDele
       const carried = Math.round(r.carried);
       const used = Math.round(r.used);
       return { player: p, carried, deposited: r.deposited, used, matches: r.matches, balance: carried + r.deposited - used };
-    }).sort((a, b) => b.balance - a.balance);
+    })
+      // Only players who played at least one match in this period. Someone who
+      // has money in the fund (deposit or carry-over) still shows, so their
+      // money never disappears from the table.
+      .filter(r => r.matches > 0 || r.deposited > 0 || r.carried !== 0)
+      .sort((a, b) => b.balance - a.balance);
 
     return {
       list, fundBalance, deposited, spent, sessions, carriedFund,
@@ -343,12 +469,19 @@ export default function Bills({ players, bills, matches = [], onSaveBill, onDele
         counts[e.playerId] = (counts[e.playerId] || 0) + 1;
       }
     }
+    // Matches played in the viewed season, to hide players who never played.
+    const played = {};
+    for (const m of matches) {
+      if (getMatchSeasonId(m) !== selectedSeasonId) continue;
+      for (const pid of matchPlayerIds(m)) played[pid] = true;
+    }
     const list = [...players]
       .map(p => ({ player: p, total: totals[p.id] || 0, count: counts[p.id] || 0 }))
+      .filter(r => played[r.player.id] || r.total > 0)
       .sort((a, b) => b.total - a.total);
     const sessions = filteredBills.filter(b => !b.type).length;
     return { list, grandTotal, sessions, topPayer: list.find(r => r.total > 0) };
-  }, [isFundView, filteredBills, players]);
+  }, [isFundView, filteredBills, players, matches, selectedSeasonId]);
 
   // ─────────────────────────────── FORMS ───────────────────────────────
   const matchesOnSessionDate = useMemo(
@@ -379,22 +512,47 @@ export default function Bills({ players, bills, matches = [], onSaveBill, onDele
   }
 
   function openDepositForm() {
-    const amounts = {}, checked = {};
-    for (const p of players) { amounts[p.id] = defaultDeposit; checked[p.id] = true; }
-    setDepositAmounts(amounts);
-    setDepositChecked(checked);
+    setDepositRows([{ playerId: "", amount: DEFAULT_DEPOSIT }]);
+    setDepositMonth(toBDDateString().slice(0, 7));
     setOpenForm(openForm === "deposit" ? null : "deposit");
   }
 
-  function applyDepositToAll() {
-    const amounts = {};
-    for (const p of players) amounts[p.id] = defaultDeposit;
-    setDepositAmounts(amounts);
+  function updateDepositRow(idx, patch) {
+    setDepositRows(prev => {
+      const next = prev.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+      // Keep exactly one empty row at the end for the next player.
+      const filled = next.filter(r => r.playerId);
+      if (filled.length < players.length && next[next.length - 1].playerId) {
+        next.push({ playerId: "", amount: DEFAULT_DEPOSIT });
+      }
+      return next;
+    });
   }
 
-  const depositPicked = players
-    .filter(p => depositChecked[p.id])
-    .map(p => ({ playerId: p.id, name: p.name, amount: Number(depositAmounts[p.id]) || 0 }))
+  function removeDepositRow(idx) {
+    setDepositRows(prev => {
+      const next = prev.filter((_, i) => i !== idx);
+      if (next.length === 0 || next[next.length - 1].playerId) next.push({ playerId: "", amount: DEFAULT_DEPOSIT });
+      return next;
+    });
+  }
+
+  // Months offered: from the fund start month up to next month (BD time).
+  const depositMonthOptions = useMemo(() => {
+    const [cy, cm] = toBDDateString().slice(0, 7).split("-").map(Number);
+    const end = new Date(cy, cm, 1); // next month
+    const out = [];
+    let [y, m] = FUND_START_MONTH.split("-").map(Number);
+    while (new Date(y, m - 1, 1) <= end) {
+      out.push(`${y}-${String(m).padStart(2, "0")}`);
+      m += 1; if (m > 12) { m = 1; y += 1; }
+    }
+    return out.reverse();
+  }, []);
+
+  const depositPicked = depositRows
+    .filter(r => r.playerId)
+    .map(r => ({ playerId: r.playerId, name: players.find(p => p.id === r.playerId)?.name || "Unknown", amount: Number(r.amount) || 0 }))
     .filter(e => e.amount > 0);
   const depositTotal = depositPicked.reduce((s, e) => s + e.amount, 0);
   const depositMonthIsFund = isFundSeason(getBillSeasonId({ date: `${depositMonth}-01` }));
@@ -666,29 +824,38 @@ export default function Bills({ players, bills, matches = [], onSaveBill, onDele
           {isAdmin && openForm === "deposit" && (
             <div className="card">
               <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}>Monthly Deposit {adminBadge}</div>
-              <div style={{ marginBottom: 10 }}>
+              <div style={{ marginBottom: 12 }}>
                 <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>Month</label>
-                <input type="month" value={depositMonth} onChange={e => setDepositMonth(e.target.value)} />
+                <select value={depositMonth} onChange={e => setDepositMonth(e.target.value)}>
+                  {depositMonthOptions.map(mo => <option key={mo} value={mo}>{formatMonthLabel(mo)}</option>)}
+                </select>
               </div>
-              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>Amount per player</label>
-              <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
-                <input type="number" min="0" value={defaultDeposit} onChange={e => setDefaultDeposit(e.target.value)} style={{ flex: 1, textAlign: "right" }} />
-                <button className="btn" onClick={applyDepositToAll} style={{ whiteSpace: "nowrap", fontSize: 12, fontWeight: 700, color: "var(--green)", borderColor: "var(--green)" }}>Apply to all</button>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
-                {players.map(p => {
-                  const on = !!depositChecked[p.id];
+              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)", display: "block", marginBottom: 4 }}>Who paid</label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
+                {depositRows.map((r, idx) => {
+                  const usedIds = depositRows.filter((_, i) => i !== idx).map(x => x.playerId).filter(Boolean);
                   return (
-                    <div key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, opacity: on ? 1 : 0.45 }}>
-                      <input type="checkbox" checked={on}
-                        onChange={e => setDepositChecked(prev => ({ ...prev, [p.id]: e.target.checked }))}
-                        style={{ width: 18, height: 18, accentColor: "#16a34a", flexShrink: 0 }} />
-                      <PlayerAvatar player={p} size={26} />
-                      <span style={{ flex: 1, fontSize: 13, fontWeight: 600, minWidth: 60 }}>{p.name}</span>
-                      <input type="number" min="0" placeholder="0" disabled={!on}
-                        value={depositAmounts[p.id] ?? ""}
-                        onChange={e => setDepositAmounts(prev => ({ ...prev, [p.id]: e.target.value }))}
-                        style={{ width: 90, textAlign: "right" }} />
+                    <div key={idx} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <PlayerSelect
+                          players={players}
+                          value={r.playerId}
+                          excludeIds={usedIds}
+                          placeholder={idx === 0 ? "Select player" : "Add another player"}
+                          onChange={pid => (pid ? updateDepositRow(idx, { playerId: pid }) : removeDepositRow(idx))}
+                        />
+                      </div>
+                      <input type="number" min="0" inputMode="numeric"
+                        value={r.amount}
+                        disabled={!r.playerId}
+                        onChange={e => updateDepositRow(idx, { amount: e.target.value })}
+                        style={{ width: 90, textAlign: "right", opacity: r.playerId ? 1 : 0.45 }} />
+                      <button type="button" onClick={() => removeDepositRow(idx)}
+                        style={{
+                          background: "none", border: "none", cursor: r.playerId ? "pointer" : "default", fontSize: 18,
+                          color: "var(--text-muted)", padding: "2px 4px", fontFamily: "inherit", lineHeight: 1,
+                          visibility: r.playerId ? "visible" : "hidden", flexShrink: 0,
+                        }}>×</button>
                     </div>
                   );
                 })}
