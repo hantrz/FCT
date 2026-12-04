@@ -5240,6 +5240,7 @@ export default function CarromTracker() {
           <Bills
             players={players}
             bills={bills}
+            matches={matches}
             onSaveBill={saveBill}
             onDeleteBill={deleteBill}
             isLoggedIn={isFirebaseUser}
@@ -5411,4 +5412,4 @@ export default function CarromTracker() {
       </footer>
     </div>
   );
-}
+}

@@ -45,15 +45,64 @@ function formatBillTimestamp(ts) {
   return `${day} ${month} ${year}, ${hours}:${minutes} ${ampm}`;
 }
 
+// Today's date (YYYY-MM-DD) in Bangladesh time, so a bill entered after
+// midnight BD time defaults to the correct day (toISOString() is UTC).
+function getBDDateString() {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Dhaka" });
+}
+
+// Normalizes any bill into [{ playerId, name, amount }] (amount > 0 only).
+// New bills store paymentsById { [playerId]: { name, amount } }.
+// Old bills only have payments { [playerName]: amount }, matched to a player by name.
+function getBillEntries(bill, players) {
+  if (bill?.paymentsById) {
+    return Object.entries(bill.paymentsById).map(([playerId, v]) => {
+      const p = players.find(pl => pl.id === playerId);
+      return { playerId, name: p?.name || v?.name || "Unknown", amount: Number(v?.amount) || 0 };
+    }).filter(e => e.amount > 0);
+  }
+  return Object.entries(bill?.payments || {}).map(([name, amt]) => {
+    const p = players.find(pl => pl.name === name);
+    return { playerId: p?.id || null, name, amount: Number(amt) || 0 };
+  }).filter(e => e.amount > 0);
+}
+
+function getMatchSeasonId(m) {
+  if (m?.seasonId) return m.seasonId;
+  const d = m?.createdAt?.toDate?.() || (m?.date ? new Date(m.date) : null);
+  return d ? getSeasonId(d) : null;
+}
+
+// Fair Share and Balance only apply from this season onward.
+const FAIR_SHARE_FROM_SEASON = 4;
+function isFairShareSeason(seasonId) {
+  const n = seasonId ? getSeasonNumber(seasonId) : null;
+  return n !== null && n >= FAIR_SHARE_FROM_SEASON;
+}
+
+function BalancePill({ value }) {
+  const style = value > 0
+    ? { background: "#dcfce7", color: "#15803d" }
+    : value < 0
+      ? { background: "#fee2e2", color: "#b91c1c" }
+      : { background: "#f3f4f6", color: "#6b7280" };
+  const text = value > 0 ? `+৳${value.toLocaleString()}` : value < 0 ? `−৳${Math.abs(value).toLocaleString()}` : "৳0";
+  return (
+    <span style={{ ...style, display: "inline-block", fontWeight: 800, fontSize: 12, padding: "3px 8px", borderRadius: 20, whiteSpace: "nowrap" }}>
+      {text}
+    </span>
+  );
+}
+
 const BILL_HISTORY_PAGE_SIZE = 5;
 
-export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLoggedIn, isAdmin, loggedInPlayerName }) {
+export default function Bills({ players, bills, matches = [], onSaveBill, onDeleteBill, isLoggedIn, isAdmin, loggedInPlayerName }) {
   const [seasonView, setSeasonView] = useState("current"); // "current" | "alltime" | "past"
   const [selectedPastSeason, setSelectedPastSeason] = useState("");
   const [showSeasonDropdown, setShowSeasonDropdown] = useState(false);
   const dropdownRef = useRef(null);
   const [showForm, setShowForm] = useState(false);
-  const [formDate, setFormDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [formDate, setFormDate] = useState(() => getBDDateString());
   const [payments, setPayments] = useState({});
   const [saving, setSaving] = useState(false);
   // All bills are already in memory (fetched once for the whole app); this
@@ -77,6 +126,9 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [showSeasonDropdown]);
 
+  // History follows the season filter, so start paging again when it changes.
+  useEffect(() => { setVisibleHistoryCount(BILL_HISTORY_PAGE_SIZE); }, [seasonView, selectedPastSeason]);
+
   function filterBills(bs) {
     if (seasonView === "alltime") return bs;
     if (seasonView === "past") {
@@ -87,27 +139,81 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
   }
 
   const filteredBills = filterBills(bills);
+  const selectedSeasonId = seasonView === "current"
+    ? currentSeasonId
+    : seasonView === "past" ? (selectedPastSeason || pastSeasons[0] || currentSeasonId) : null;
 
+  // Totals keyed by player id (old name-keyed bills are matched by name).
   const playerTotals = {};
   const playerCounts = {};
   let grandTotal = 0;
-  for (const p of players) {
-    playerTotals[p.name] = 0;
-    playerCounts[p.name] = 0;
-  }
   for (const bill of filteredBills) {
-    for (const [name, amt] of Object.entries(bill.payments || {})) {
-      const amount = Number(amt) || 0;
-      if (amount > 0) {
-        playerTotals[name] = (playerTotals[name] || 0) + amount;
-        playerCounts[name] = (playerCounts[name] || 0) + 1;
-        grandTotal += amount;
-      }
+    for (const e of getBillEntries(bill, players)) {
+      grandTotal += e.amount;
+      if (!e.playerId) continue;
+      playerTotals[e.playerId] = (playerTotals[e.playerId] || 0) + e.amount;
+      playerCounts[e.playerId] = (playerCounts[e.playerId] || 0) + 1;
     }
   }
 
+  // Fair Share for one season: season bill total split by matches played.
+  function computeFairShare(seasonId) {
+    const result = {};
+    const seasonBills = bills.filter(b => getBillSeasonId(b) === seasonId);
+    let seasonTotal = 0;
+    for (const bill of seasonBills) {
+      for (const e of getBillEntries(bill, players)) {
+        seasonTotal += e.amount;
+        if (!e.playerId) continue;
+        result[e.playerId] = result[e.playerId] || { matches: 0, fair: 0, paid: 0 };
+        result[e.playerId].paid += e.amount;
+      }
+    }
+    let slots = 0;
+    for (const m of matches) {
+      if (getMatchSeasonId(m) !== seasonId) continue;
+      for (const pid of [...(m.team1 || []), ...(m.team2 || [])]) {
+        result[pid] = result[pid] || { matches: 0, fair: 0, paid: 0 };
+        result[pid].matches += 1;
+        slots += 1;
+      }
+    }
+    for (const pid of Object.keys(result)) {
+      result[pid].fair = slots > 0 ? (seasonTotal * result[pid].matches) / slots : 0;
+    }
+    return result;
+  }
+
+  const showFairShare = seasonView === "alltime" ? true : isFairShareSeason(selectedSeasonId);
+
+  const fairShare = useMemo(() => {
+    if (!showFairShare) return {};
+    const seasonIds = seasonView === "alltime"
+      ? Array.from(new Set([
+          ...bills.map(getBillSeasonId),
+          ...matches.map(getMatchSeasonId),
+        ].filter(isFairShareSeason)))
+      : [selectedSeasonId];
+    const sum = {};
+    for (const sid of seasonIds) {
+      for (const [pid, v] of Object.entries(computeFairShare(sid))) {
+        sum[pid] = sum[pid] || { matches: 0, fair: 0, paid: 0 };
+        sum[pid].matches += v.matches;
+        sum[pid].fair += v.fair;
+        sum[pid].paid += v.paid;
+      }
+    }
+    const out = {};
+    for (const [pid, v] of Object.entries(sum)) {
+      const fair = Math.round(v.fair);
+      out[pid] = { matches: v.matches, fair, balance: Math.round(v.paid) - fair };
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showFairShare, seasonView, selectedSeasonId, bills, matches, players]);
+
   const leaderboard = [...players]
-    .map(p => ({ player: p, total: playerTotals[p.name] || 0, count: playerCounts[p.name] || 0 }))
+    .map(p => ({ player: p, total: playerTotals[p.id] || 0, count: playerCounts[p.id] || 0 }))
     .sort((a, b) => b.total - a.total);
 
   const topPayer = leaderboard.find(r => r.total > 0);
@@ -118,16 +224,20 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
     if (formTotal === 0) return;
     setSaving(true);
     try {
+      // payments state is keyed by player id. Save paymentsById as the source
+      // of truth, plus the old name-keyed payments map for compatibility.
+      const paid = Object.entries(payments)
+        .map(([playerId, v]) => ({ playerId, amount: Number(v) || 0, name: players.find(p => p.id === playerId)?.name }))
+        .filter(e => e.amount > 0 && e.name);
       await onSaveBill({
         date: formDate,
-        payments: Object.fromEntries(
-          Object.entries(payments).map(([k, v]) => [k, Number(v) || 0])
-        ),
-        total: formTotal,
+        paymentsById: Object.fromEntries(paid.map(e => [e.playerId, { name: e.name, amount: e.amount }])),
+        payments: Object.fromEntries(paid.map(e => [e.name, e.amount])),
+        total: paid.reduce((s, e) => s + e.amount, 0),
         addedBy: loggedInPlayerName || "Unknown",
       });
       setPayments({});
-      setFormDate(new Date().toISOString().slice(0, 10));
+      setFormDate(getBDDateString());
       setShowForm(false);
     } finally {
       setSaving(false);
@@ -252,11 +362,14 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
       {/* SECTION C: Payment Leaderboard */}
       <style>{`
         @media (max-width: 640px) {
-          .bills-col-times, .bills-col-share, .bills-col-bar { display: none; }
+          .bills-col-times, .bills-col-share, .bills-col-bar, .bills-col-fair { display: none; }
           .bills-mobile-sub { display: block; }
         }
         @media (min-width: 641px) {
-          .bills-mobile-sub { display: none; }
+          .bills-mobile-sub, .bills-mobile-balance { display: none; }
+        }
+        @media (max-width: 640px) {
+          .bills-paid-cell-fs { display: none; }
         }
       `}</style>
       <div className="table-wrap">
@@ -265,10 +378,18 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
             <tr>
               <th style={{ width: 32 }}>No</th>
               <th>Player</th>
-              <th style={{ textAlign: "right" }}>Total</th>
+              <th className={showFairShare ? "bills-paid-cell-fs" : undefined} style={{ textAlign: "right" }}>{showFairShare ? "Paid" : "Total"}</th>
+              {showFairShare && <th className="bills-mobile-balance" style={{ textAlign: "right" }}>Balance</th>}
               <th className="bills-col-times" style={{ textAlign: "right" }}>Times</th>
               <th className="bills-col-share" style={{ textAlign: "right" }}>Share</th>
               <th className="bills-col-bar" style={{ width: 60 }}></th>
+              {showFairShare && (
+                <>
+                  <th className="bills-col-fair" style={{ textAlign: "right" }}>Matches</th>
+                  <th className="bills-col-fair" style={{ textAlign: "right" }}>Fair Share</th>
+                  <th className="bills-col-fair" style={{ textAlign: "right" }}>Balance</th>
+                </>
+              )}
             </tr>
           </thead>
           <tbody>
@@ -276,6 +397,7 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
               const share = grandTotal > 0 ? Math.round((total / grandTotal) * 100) : 0;
               const isZero = total === 0;
               const rankColor = idx === 0 ? "#e07b20" : idx <= 2 ? "#1a9e1a" : "var(--text-muted)";
+              const fs = fairShare[player.id] || { matches: 0, fair: 0, balance: 0 };
               return (
                 <tr key={player.id}>
                   <td style={{ fontWeight: 700, fontSize: 13, color: rankColor, verticalAlign: "top", paddingTop: 11 }}>{idx + 1}</td>
@@ -287,15 +409,27 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
                       </span>
                     </div>
                     <div className="bills-mobile-sub" style={{ marginTop: 5, paddingLeft: 33 }}>
+                      {showFairShare && (
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 2 }}>
+                          Paid <b style={{ color: isZero ? "var(--danger)" : "var(--text)", fontWeight: 700 }}>৳{total.toLocaleString()}</b>
+                          {" · "}Fair <b style={{ color: "var(--text)", fontWeight: 700 }}>৳{fs.fair.toLocaleString()}</b>
+                          {" · "}{fs.matches} matches
+                        </div>
+                      )}
                       <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{count} times · {share}%</span>
                       <div style={{ marginTop: 4, height: 5, background: "var(--border)", borderRadius: 5, overflow: "hidden" }}>
                         <div style={{ width: `${share}%`, height: "100%", background: "linear-gradient(90deg, var(--green), #1dc400)", borderRadius: 5 }} />
                       </div>
                     </div>
                   </td>
-                  <td style={{ textAlign: "right", fontWeight: 700, color: isZero ? "var(--danger)" : "var(--green)", verticalAlign: "top", paddingTop: 11 }}>
+                  <td className={showFairShare ? "bills-paid-cell-fs" : undefined} style={{ textAlign: "right", fontWeight: 700, color: isZero ? "var(--danger)" : "var(--green)", verticalAlign: "top", paddingTop: 11 }}>
                     ৳{total.toLocaleString()}
                   </td>
+                  {showFairShare && (
+                    <td className="bills-mobile-balance" style={{ textAlign: "right", verticalAlign: "top", paddingTop: 9 }}>
+                      <BalancePill value={fs.balance} />
+                    </td>
+                  )}
                   <td className="bills-col-times" style={{ textAlign: "right", color: "var(--text-muted)", fontSize: 12 }}>{count}</td>
                   <td className="bills-col-share" style={{ textAlign: "right", fontSize: 12, color: "var(--text-muted)" }}>{share}%</td>
                   <td className="bills-col-bar">
@@ -305,12 +439,24 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
                       </div>
                     </div>
                   </td>
+                  {showFairShare && (
+                    <>
+                      <td className="bills-col-fair" style={{ textAlign: "right", color: "var(--text-muted)", fontSize: 12 }}>{fs.matches}</td>
+                      <td className="bills-col-fair" style={{ textAlign: "right", color: "var(--text-muted)", fontSize: 12 }}>৳{fs.fair.toLocaleString()}</td>
+                      <td className="bills-col-fair" style={{ textAlign: "right" }}><BalancePill value={fs.balance} /></td>
+                    </>
+                  )}
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
+      {showFairShare && seasonView === "alltime" && (
+        <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: -8 }}>
+          Fair Share and Balance count from Season {FAIR_SHARE_FROM_SEASON}.
+        </p>
+      )}
 
       {/* SECTION D: New Bill Entry */}
       {isLoggedIn && (
@@ -336,8 +482,8 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
                       type="number"
                       min="0"
                       placeholder="0"
-                      value={payments[p.name] || ""}
-                      onChange={e => setPayments(prev => ({ ...prev, [p.name]: e.target.value }))}
+                      value={payments[p.id] || ""}
+                      onChange={e => setPayments(prev => ({ ...prev, [p.id]: e.target.value }))}
                       style={{ width: 90, textAlign: "right" }}
                     />
                   </div>
@@ -359,19 +505,18 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
       {/* SECTION E: Session History */}
       <div>
         <p className="section-label">Bill History</p>
-        {bills.length === 0 ? (
-          <div className="empty"><p>No bill entries yet.</p></div>
+        {filteredBills.length === 0 ? (
+          <div className="empty"><p>No bill entries for this season.</p></div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {[...bills].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, visibleHistoryCount).map(bill => (
+            {[...filteredBills].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, visibleHistoryCount).map(bill => (
               <div key={bill.id} className="match-item">
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-muted)", marginBottom: 6 }}>{bill.date}</div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                    {Object.entries(bill.payments || {})
-                      .filter(([, amt]) => Number(amt) > 0)
-                      .map(([name, amt]) => (
-                        <span key={name} style={{
+                    {getBillEntries(bill, players)
+                      .map(({ playerId, name, amount: amt }) => (
+                        <span key={playerId || name} style={{
                           background: "var(--green-light)", color: "var(--green-dark)",
                           border: "1px solid var(--border-strong)", borderRadius: 20,
                           fontSize: 11, fontWeight: 600, padding: "2px 8px",
@@ -402,13 +547,13 @@ export default function Bills({ players, bills, onSaveBill, onDeleteBill, isLogg
                 )}
               </div>
             ))}
-            {bills.length > visibleHistoryCount && (
+            {filteredBills.length > visibleHistoryCount && (
               <button
                 className="btn"
                 onClick={() => setVisibleHistoryCount(c => c + BILL_HISTORY_PAGE_SIZE)}
                 style={{ alignSelf: "center", fontSize: 13, padding: "8px 20px", marginTop: 4 }}
               >
-                Load more ({bills.length - visibleHistoryCount} remaining)
+                Load more ({filteredBills.length - visibleHistoryCount} remaining)
               </button>
             )}
           </div>
